@@ -377,6 +377,13 @@
         let phoneAudioTrack = null;
         let phoneAudioEl = null;
         let phoneActive = false;
+        let lkRetryTimer = null;
+        let lkRetries = 0;
+        // Depois que a pessoa toca em "ativar o som", o navegador já permite áudio:
+        // reconexões e faixas novas NÃO podem voltar a mutar sozinhas.
+        let audioUnlocked = false;
+        let screenRefreshTimer = null;
+        let lastScreenRefresh = 0;
 
         // ---------- Seletor de emojis (estilo WhatsApp) ----------
         const EMOJI_CATEGORIES = [
@@ -533,6 +540,21 @@
             if (unmuteOverlay) unmuteOverlay.style.display = muted ? 'flex' : 'none';
         }
 
+        // Para faixas novas (reconexão, celular voltou etc.): respeita a escolha da pessoa.
+        // Se o navegador bloquear o áudio, aí sim muta e mostra o aviso.
+        function playRemoteMedia() {
+            setScreenMuted(!audioUnlocked);
+            const p = screenVideoElem.play();
+            if (p && p.catch) {
+                p.catch(() => {
+                    if (!screenVideoElem.muted) {
+                        setScreenMuted(true);
+                        screenVideoElem.play().catch(() => {});
+                    }
+                });
+            }
+        }
+
         function setLocalPreviewMuted() {
             screenVideoElem.muted = true;
             if (unmuteOverlay) unmuteOverlay.style.display = 'none';
@@ -613,7 +635,7 @@
             if (!player || !player.loadVideoById) return false;
             isRemoteAction = true;
             if (videoId) {
-                if (currentUser !== currentHost && player.mute) {
+                if (currentUser !== currentHost && !audioUnlocked && player.mute) {
                     player.mute();
                     unmuteOverlay.style.display = 'flex';
                 }
@@ -632,11 +654,14 @@
                 setLocalPreviewMuted();
                 return;
             }
+            audioUnlocked = true;
             if (player && player.unMute) {
                 player.unMute();
                 player.setVolume(100);
             }
             setScreenMuted(false);
+            screenVideoElem.play().catch(() => {});
+            if (phoneAudioEl) phoneAudioEl.play().catch(() => {});
         }
 
         // 'create' = criar sala nova | 'join' = entrar em sala que já existe
@@ -806,12 +831,16 @@
             } else if (event.data === YT.PlayerState.PAUSED) {
                 socket.emit('video_action', { room: currentRoom, action: 'pause', time: currentTime });
             } else if (event.data === YT.PlayerState.ENDED) {
-                nextVideo();
+                // Durante o compartilhamento de tela, o fim do vídeo do YouTube (que fica
+                // por trás) não pode trocar de vídeo: isso derrubava a tela de todo mundo.
+                if (!localStream) nextVideo();
             }
         }
 
         socket.on('load_video', (data) => {
-            stopScreenShareLocal();
+            // Só o dono encerra o compartilhamento (e avisa todos via stop_screen_view).
+            // Antes, cada espectador fechava a própria conexão aqui e ficava com tela preta.
+            if (localStream && data.video_id) stopScreenShareLocal();
             if (!applyVideo(data.video_id, 0, true)) {
                 pendingVideo = { video_id: data.video_id, time: 0, playing: true };
             }
@@ -834,8 +863,10 @@
             updateUsersUI(state.users || [], currentHost, mutedUsers);
 
             // Entrou com o celular já transmitindo: conecta para assistir
+            // (numa reconexão do chat, se o vídeo do celular ainda está ligado, não derruba)
             phoneActive = !!state.phone_active;
-            if (phoneActive) requestPhoneView();
+            if (phoneActive && !lkRoom) requestPhoneView();
+            else if (!phoneActive && lkRoom) stopPhoneView();
         });
 
         socket.on('update_playlist', (data) => {
@@ -968,8 +999,24 @@
             try {
                 localStream = await navigator.mediaDevices.getDisplayMedia({
                     video: { width: { ideal: 1920, max: 3840 }, height: { ideal: 1080, max: 2160 }, frameRate: { ideal: 60 } },
-                    audio: true
+                    // Sem processamento de "voz": o controle automático de ganho (AGC)
+                    // baixava o volume do filme do nada; supressão de ruído cortava trilha.
+                    audio: {
+                        echoCancellation: false,
+                        noiseSuppression: false,
+                        autoGainControl: false,
+                        suppressLocalAudioPlayback: false
+                    }
                 });
+
+                const vTrack = localStream.getVideoTracks()[0];
+                // Filme = movimento: prefere manter a fluidez em vez de congelar a imagem
+                if (vTrack && 'contentHint' in vTrack) vTrack.contentHint = 'motion';
+                localStream.getAudioTracks().forEach(t => { if ('contentHint' in t) t.contentHint = 'music'; });
+
+                // O YouTube que fica por trás pausa (e sincroniza a pausa com todos);
+                // senão, quando ele termina, a fila avança e derruba a tela.
+                if (player && player.pauseVideo) { try { player.pauseVideo(); } catch (e) {} }
 
                 screenVideoElem.srcObject = localStream;
                 setLocalPreviewMuted();
@@ -1007,6 +1054,7 @@
                 const parameters = sender.getParameters();
                 if (!parameters.encodings) parameters.encodings = [{}];
                 parameters.encodings[0].maxBitrate = 4000000;
+                parameters.degradationPreference = 'maintain-framerate';
                 sender.setParameters(parameters).catch(e => {});
             }
 
@@ -1016,13 +1064,38 @@
                 }
             };
 
+            // Conexão morta com esse espectador: libera (antes ficava aberta para sempre).
+            // O próprio espectador pede uma conexão nova (screen_refresh).
+            pc.onconnectionstatechange = () => {
+                if ((pc.connectionState === 'failed' || pc.connectionState === 'closed')
+                        && peerConnections[targetSid] === pc) {
+                    try { pc.close(); } catch (e) {}
+                    delete peerConnections[targetSid];
+                }
+            };
+
             try {
                 const offer = await pc.createOffer();
+                offer.sdp = tuneOpus(offer.sdp);
                 await pc.setLocalDescription(offer);
                 socket.emit('screen_signal', { room: currentRoom, target_sid: targetSid, type: 'offer', sdp: offer });
             } catch (err) {
                 console.error("Erro ao criar offer WebRTC:", err);
             }
+        }
+
+        // Opus por padrão é mono e afinado para voz: liga estéreo e mais bitrate (filme)
+        function tuneOpus(sdp) {
+            if (!sdp) return sdp;
+            const m = sdp.match(/a=rtpmap:(\d+) opus\/48000/i);
+            if (!m) return sdp;
+            const pt = m[1];
+            const re = new RegExp(`a=fmtp:${pt} ([^\\r\\n]*)`);
+            return sdp.replace(re, (line, params) => {
+                const extra = ['stereo=1', 'sprop-stereo=1', 'maxaveragebitrate=192000']
+                    .filter(p => !params.includes(p.split('=')[0] + '='));
+                return extra.length ? `${line};${extra.join(';')}` : line;
+            });
         }
 
         socket.on('request_screen_offer', async (data) => {
@@ -1055,7 +1128,46 @@
             delete pendingCandidates[sid];
         }
 
+        // Espectador: a conexão com o dono caiu (troca de rede, Wi-Fi oscilou...).
+        // Antes ficava tela preta até o dono parar e recomeçar; agora pede uma nova sozinho.
+        function requestScreenRefresh() {
+            clearTimeout(screenRefreshTimer);
+            screenRefreshTimer = null;
+            if (localStream || !currentRoom) return;
+            const now = Date.now();
+            const wait = Math.max(0, 3000 - (now - lastScreenRefresh));
+            if (wait > 0) {
+                screenRefreshTimer = setTimeout(requestScreenRefresh, wait);
+                return;
+            }
+            lastScreenRefresh = now;
+            socket.emit('screen_refresh', { room: currentRoom });
+        }
+
+        function watchViewerPeer(pc, senderId) {
+            pc.onconnectionstatechange = () => {
+                if (peerConnections[senderId] !== pc) return;
+                const st = pc.connectionState;
+                if (st === 'connected') {
+                    clearTimeout(screenRefreshTimer);
+                    screenRefreshTimer = null;
+                } else if (st === 'failed') {
+                    requestScreenRefresh();
+                } else if (st === 'disconnected') {
+                    // 'disconnected' às vezes volta sozinho; espera um pouco antes de refazer
+                    clearTimeout(screenRefreshTimer);
+                    screenRefreshTimer = setTimeout(() => {
+                        if (peerConnections[senderId] === pc && pc.connectionState !== 'connected') {
+                            requestScreenRefresh();
+                        }
+                    }, 5000);
+                }
+            };
+        }
+
         socket.on('stop_screen_view', () => {
+            clearTimeout(screenRefreshTimer);
+            screenRefreshTimer = null;
             // Fecha as conexões antigas para que o próximo compartilhamento comece limpo
             Object.keys(peerConnections).forEach(closePeer);
             clearScreenVideo();
@@ -1076,8 +1188,11 @@
 
             try {
                 if (data.type === 'offer') {
-                    // Toda oferta nova = conexão nova (a antiga pode estar encerrada)
-                    closePeer(senderId);
+                    // Toda oferta nova = conexão nova (a antiga pode estar encerrada).
+                    // Espectador só assiste a um dono: fecha também conexões de um sid
+                    // antigo do dono (ele pode ter reconectado), senão elas "falham" depois
+                    // e derrubam a conexão boa.
+                    Object.keys(peerConnections).forEach(closePeer);
                     pendingCandidates[senderId] = [];
 
                     const pc = new RTCPeerConnection(config);
@@ -1090,15 +1205,17 @@
                     };
 
                     pc.ontrack = (event) => {
-                        screenVideoElem.srcObject = event.streams[0];
+                        const stream = event.streams[0] || new MediaStream([event.track]);
+                        if (screenVideoElem.srcObject !== stream) screenVideoElem.srcObject = stream;
                         setScreenVisible(true);
-                        setScreenMuted(true);
-                        screenVideoElem.play().catch(() => {});
+                        playRemoteMedia();
                     };
+                    watchViewerPeer(pc, senderId);
 
                     await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
                     await flushCandidates(senderId, pc);
                     const ans = await pc.createAnswer();
+                    ans.sdp = tuneOpus(ans.sdp);
                     await pc.setLocalDescription(ans);
                     socket.emit('screen_signal', { room: currentRoom, target_sid: senderId, type: 'answer', sdp: ans });
                     return;
@@ -1125,6 +1242,8 @@
         // ---------- Transmissão vinda do app do celular (via LiveKit) ----------
         function stopPhoneView() {
             clearTimeout(lkWaitTimer);
+            clearTimeout(lkRetryTimer);
+            lkRetryTimer = null;
             const oldRoom = lkRoom;
             lkRoom = null;  // zera antes para o evento Disconnected não chamar isso de novo
             if (oldRoom) {
@@ -1146,8 +1265,22 @@
             socket.emit('phone_view_token', { room: currentRoom });
         }
 
+        // A conexão com o LiveKit caiu mas o celular continua transmitindo:
+        // reconecta sozinho em vez de deixar a tela preta.
+        function scheduleLkRetry() {
+            clearTimeout(lkRetryTimer);
+            if (!phoneActive || lkRetries >= 8) return;
+            const delay = Math.min(15000, 1500 * Math.pow(2, lkRetries));
+            lkRetries++;
+            lkRetryTimer = setTimeout(() => {
+                lkRetryTimer = null;
+                if (phoneActive && !lkRoom) requestPhoneView();
+            }, delay);
+        }
+
         socket.on('phone_screen', (data) => {
             phoneActive = !!data.active;
+            lkRetries = 0;
             if (phoneActive) requestPhoneView();
             else stopPhoneView();
         });
@@ -1164,18 +1297,25 @@
                     const audioEl = document.createElement('audio');
                     audioEl.autoplay = true;
                     audioEl.playsInline = true;
-                    audioEl.muted = screenVideoElem.muted;
+                    if (phoneAudioEl) { try { phoneAudioEl.remove(); } catch (e) {} }
+                    audioEl.muted = !audioUnlocked;
                     document.body.appendChild(audioEl);
                     phoneAudioEl = audioEl;
                     track.attach(audioEl);
-                    audioEl.play().catch(() => {});
+                    audioEl.play().catch(() => {
+                        if (!audioEl.muted) {
+                            setScreenMuted(true);
+                            audioEl.play().catch(() => {});
+                        }
+                    });
+                    if (!audioUnlocked && unmuteOverlay) unmuteOverlay.style.display = 'flex';
                     return;
                 }
                 if (track.kind !== LivekitClient.Track.Kind.Video) return;
+                lkRetries = 0;
                 track.attach(screenVideoElem);
-                setScreenMuted(true);
                 setScreenVisible(true);
-                screenVideoElem.play().catch(() => {});
+                playRemoteMedia();
             });
             room.on(LivekitClient.RoomEvent.TrackUnsubscribed, (track) => {
                 if (track.kind === LivekitClient.Track.Kind.Audio) {
@@ -1191,7 +1331,9 @@
                 if (!localStream) setScreenVisible(false);
             });
             room.on(LivekitClient.RoomEvent.Disconnected, () => {
-                if (lkRoom === room) stopPhoneView();
+                if (lkRoom !== room) return;
+                stopPhoneView();
+                scheduleLkRetry();
             });
 
             try {
@@ -1200,7 +1342,10 @@
                 lkWaitTimer = setTimeout(() => { if (lkRoom === room) stopPhoneView(); }, 20000);
             } catch (e) {
                 console.error('Erro ao conectar na transmissão do celular:', e);
-                if (lkRoom === room) stopPhoneView();
+                if (lkRoom === room) {
+                    stopPhoneView();
+                    scheduleLkRetry();
+                }
             }
         });
 
