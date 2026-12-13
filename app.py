@@ -1,5 +1,6 @@
 import math
 import os
+os.environ["PATH"] = r"C:\Users\matt-\AppData\Local\Microsoft\WinGet\Packages\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-9.1-full_build\bin" + os.pathsep + os.environ.get("PATH", "")
 import re
 import time
 import secrets
@@ -579,6 +580,18 @@ def on_screen_status(data):
         for sid in room_sids(room):
             if sid != request.sid:
                 emit_to(request.sid, 'request_screen_offer', {'target_sid': sid})
+
+@socketio.on('screen_refresh')
+def on_screen_refresh(data):
+    """Um espectador perdeu a conexão de vídeo com o dono: pede uma oferta nova
+    (antes só voltava se o dono parasse e recomeçasse a transmissão)."""
+    room = str(as_dict(data).get('room', ''))
+    if not member_of(room):
+        return
+    state = rooms_state[room]
+    host_sid = state.get('host_sid')
+    if state.get('screen_active') and host_sid and host_sid != request.sid:
+        emit_to(host_sid, 'request_screen_offer', {'target_sid': request.sid})
 
 @socketio.on('screen_signal')
 def on_screen_signal(data):
