@@ -101,6 +101,16 @@
             cursor: pointer; font-weight: bold; font-size: 0.9rem; box-shadow: 0 4px 15px rgba(0,0,0,0.6);
         }
 
+        /* Camada que captura toques sobre o vídeo (o iframe do YouTube engole os toques).
+           Só aparece em telas de toque: duplo toque = tela cheia, toque simples = play/pause (dono). */
+        #tap-catcher {
+            position: absolute; inset: 0; z-index: 40; display: none;
+            touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+        }
+        @media (pointer: coarse) {
+            #tap-catcher { display: block; }
+        }
+
         #reactions-layer {
             position: absolute; inset: 0; pointer-events: none; overflow: hidden; z-index: 50;
         }
@@ -291,6 +301,7 @@
             <div id="unmute-overlay" onclick="unmuteVideo()">🔊 Toque aqui para ativar o som</div>
             <div id="player"></div>
             <video id="screen-share-video" autoplay playsinline muted></video>
+            <div id="tap-catcher"></div>
             <div id="reactions-layer"></div>
             <div id="twitch-chat-overlay"></div>
         </div>
@@ -598,6 +609,39 @@
 
         document.addEventListener('fullscreenchange', syncFullscreenState);
         document.addEventListener('webkitfullscreenchange', syncFullscreenState);
+
+        // Duplo toque no vídeo (celular/app) entra e sai da tela cheia.
+        (function setupDoubleTapFullscreen() {
+            const catcher = document.getElementById('tap-catcher');
+            if (!catcher) return;
+            const DOUBLE_TAP_MS = 300;
+            let lastTap = 0;
+            let singleTapTimer = null;
+
+            catcher.addEventListener('click', (e) => {
+                e.preventDefault();
+                const now = Date.now();
+                if (now - lastTap < DOUBLE_TAP_MS) {
+                    clearTimeout(singleTapTimer);
+                    singleTapTimer = null;
+                    lastTap = 0;
+                    toggleCustomFullscreen();
+                    return;
+                }
+                lastTap = now;
+                singleTapTimer = setTimeout(() => {
+                    singleTapTimer = null;
+                    // Toque simples: mantém o comportamento de antes (tocar no vídeo pausa/continua),
+                    // mas só para o dono, que é quem controla a sala.
+                    if (currentUser !== currentHost || !player || !player.getPlayerState) return;
+                    if (screenVideoElem.style.display === 'block') return;
+                    try {
+                        if (player.getPlayerState() === YT.PlayerState.PLAYING) player.pauseVideo();
+                        else player.playVideo();
+                    } catch (err) {}
+                }, DOUBLE_TAP_MS);
+            });
+        })();
 
         function setTheme(accent, hover, dot) {
             document.documentElement.style.setProperty('--accent', accent);
@@ -998,7 +1042,7 @@
             }
             try {
                 localStream = await navigator.mediaDevices.getDisplayMedia({
-                    video: { width: { ideal: 1920, max: 3840 }, height: { ideal: 1080, max: 2160 }, frameRate: { ideal: 60 } },
+                    video: { width: { ideal: 1920, max: 3840 }, height: { ideal: 1080, max: 2160 }, frameRate: { ideal: 30, max: 30 } },
                     // Sem processamento de "voz": o controle automático de ganho (AGC)
                     // baixava o volume do filme do nada; supressão de ruído cortava trilha.
                     audio: {
@@ -1010,8 +1054,9 @@
                 });
 
                 const vTrack = localStream.getVideoTracks()[0];
-                // Filme = movimento: prefere manter a fluidez em vez de congelar a imagem
-                if (vTrack && 'contentHint' in vTrack) vTrack.contentHint = 'motion';
+                // 'detail' = mantém a imagem nítida ('motion' fazia o Chrome baixar a
+                // resolução na primeira oscilação e a imagem ficava borrada)
+                if (vTrack && 'contentHint' in vTrack) vTrack.contentHint = 'detail';
                 localStream.getAudioTracks().forEach(t => { if ('contentHint' in t) t.contentHint = 'music'; });
 
                 // O YouTube que fica por trás pausa (e sincroniza a pausa com todos);
@@ -1054,7 +1099,9 @@
                 const parameters = sender.getParameters();
                 if (!parameters.encodings) parameters.encodings = [{}];
                 parameters.encodings[0].maxBitrate = 4000000;
-                parameters.degradationPreference = 'maintain-framerate';
+                // Filme é 24 fps: 30 basta e cada espectador custa metade do esforço de 60
+                parameters.encodings[0].maxFramerate = 30;
+                parameters.degradationPreference = 'maintain-resolution';
                 sender.setParameters(parameters).catch(e => {});
             }
 
