@@ -94,6 +94,16 @@
         }
         #custom-fs-btn:hover { background: var(--accent); border-color: var(--accent); }
 
+        /* Mini janela (Picture-in-Picture): logo abaixo do botão de tela cheia */
+        #pip-btn {
+            position: absolute; top: 58px; right: 15px; z-index: 60;
+            background: rgba(15, 15, 19, 0.75); border: 1px solid rgba(255, 255, 255, 0.25);
+            color: #fff; padding: 0.45rem 0.75rem; border-radius: 8px;
+            font-size: 0.85rem; cursor: pointer; backdrop-filter: blur(4px);
+            display: none; align-items: center; gap: 0.35rem;
+        }
+        #pip-btn:hover { background: var(--accent); border-color: var(--accent); }
+
         #unmute-overlay {
             position: absolute; top: 15px; left: 50%; transform: translateX(-50%);
             z-index: 60; background: rgba(0,0,0,0.85); border: 1px solid var(--accent);
@@ -298,9 +308,10 @@
     <main>
         <div class="video-container" id="vid-container">
             <button id="custom-fs-btn" onclick="toggleCustomFullscreen()">⛶ Tela Cheia</button>
+            <button id="pip-btn" type="button" onclick="togglePip()">🗗 Mini janela</button>
             <div id="unmute-overlay" onclick="unmuteVideo()">🔊 Toque aqui para ativar o som</div>
             <div id="player"></div>
-            <video id="screen-share-video" autoplay playsinline muted></video>
+            <video id="screen-share-video" autoplay playsinline muted autopictureinpicture></video>
             <div id="tap-catcher"></div>
             <div id="reactions-layer"></div>
             <div id="twitch-chat-overlay"></div>
@@ -538,12 +549,75 @@
 
         function setScreenVisible(visible) {
             screenVideoElem.style.display = visible ? 'block' : 'none';
+            updatePipBtn();
         }
 
         function clearScreenVideo() {
+            exitPip();
             setScreenVisible(false);
             screenVideoElem.srcObject = null;
         }
+
+        // ---------- Mini janela (Picture-in-Picture), igual à do YouTube ----------
+        // Funciona com a transmissão de tela (do computador ou do celular).
+        const pipBtn = document.getElementById('pip-btn');
+
+        function pipSupported() {
+            return Boolean((document.pictureInPictureEnabled && screenVideoElem.requestPictureInPicture)
+                || typeof screenVideoElem.webkitSetPresentationMode === 'function');
+        }
+
+        function inPip() {
+            return document.pictureInPictureElement === screenVideoElem
+                || screenVideoElem.webkitPresentationMode === 'picture-in-picture';
+        }
+
+        function updatePipBtn() {
+            if (!pipBtn) return;
+            const show = pipSupported() && screenVideoElem.style.display === 'block';
+            pipBtn.style.display = show ? 'flex' : 'none';
+            pipBtn.innerText = inPip() ? '🗗 Voltar' : '🗗 Mini janela';
+        }
+
+        async function enterPip() {
+            if (screenVideoElem.style.display !== 'block' || inPip()) return;
+            try {
+                if (document.pictureInPictureEnabled && screenVideoElem.requestPictureInPicture) {
+                    await screenVideoElem.requestPictureInPicture();
+                } else if (screenVideoElem.webkitSetPresentationMode) {
+                    screenVideoElem.webkitSetPresentationMode('picture-in-picture');
+                }
+            } catch (e) {
+                console.warn('Mini janela indisponível:', e);
+            }
+        }
+
+        function exitPip() {
+            try {
+                if (document.pictureInPictureElement === screenVideoElem) {
+                    document.exitPictureInPicture().catch(() => {});
+                } else if (screenVideoElem.webkitPresentationMode === 'picture-in-picture') {
+                    screenVideoElem.webkitSetPresentationMode('inline');
+                }
+            } catch (e) {}
+        }
+
+        function togglePip() {
+            if (inPip()) exitPip();
+            else enterPip();
+        }
+
+        screenVideoElem.addEventListener('enterpictureinpicture', updatePipBtn);
+        screenVideoElem.addEventListener('leavepictureinpicture', updatePipBtn);
+        screenVideoElem.addEventListener('webkitpresentationmodechanged', updatePipBtn);
+        // Safari/iPhone: entra na mini janela sozinho ao sair do navegador
+        try { screenVideoElem.autoPictureInPicture = true; } catch (e) {}
+        // Chrome: abre a mini janela sozinho ao trocar de aba/app, quando o navegador permitir
+        try {
+            if (navigator.mediaSession && navigator.mediaSession.setActionHandler) {
+                navigator.mediaSession.setActionHandler('enterpictureinpicture', () => enterPip());
+            }
+        } catch (e) {}
 
         function setScreenMuted(muted) {
             screenVideoElem.muted = muted;
@@ -773,24 +847,67 @@
             socket.emit('join', { ...savedJoin, mode: 'join', rejoin: true });
         });
 
+        // ---------- Sessão da aba ----------
+        // O celular costuma descarregar a aba quando você troca de app; ao voltar, a página
+        // recarrega do zero. sessionStorage sobrevive a isso, mas some quando a ABA é fechada:
+        // trocar de app = continua na sala; fechar a aba = encerra a sessão.
+        const SESSION_KEY = 'pipocalive_session';
+
+        function saveSession(token) {
+            try {
+                sessionStorage.setItem(SESSION_KEY, JSON.stringify({
+                    username: currentUser, room: currentRoom, token: token
+                }));
+            } catch (e) {}
+        }
+
+        function clearSession() {
+            try { sessionStorage.removeItem(SESSION_KEY); } catch (e) {}
+        }
+
+        (function restoreSession() {
+            let saved = null;
+            try { saved = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null'); } catch (e) {}
+            if (!saved || typeof saved.username !== 'string' || typeof saved.room !== 'string'
+                    || !saved.username || !saved.room) return;
+            currentUser = saved.username;
+            currentRoom = saved.room;
+            document.getElementById('username').value = saved.username;
+            document.getElementById('room').value = saved.room;
+            setMode('join');
+            document.getElementById('login-error').innerText = '🔄 Voltando para a sala...';
+            // A chave entra no lugar da senha; o 'connect' do socket faz a entrada
+            savedJoin = { username: saved.username, room: saved.room, token: saved.token || '', mode: 'join' };
+            if (socket.connected) socket.emit('join', { ...savedJoin, rejoin: true });
+        })();
+
         function notifyLeave() {
             if (currentRoom) socket.emit('leave');
         }
 
         function leaveRoom() {
+            clearSession();
             stopScreenShareLocal();
             if (player && player.stopVideo) player.stopVideo();
             notifyLeave();
             setTimeout(() => window.location.reload(), 150);
         }
 
-        window.addEventListener('pagehide', notifyLeave);
-        window.addEventListener('beforeunload', notifyLeave);
+        // Sem 'leave' ao descarregar a página: no celular isso acontece só por trocar de app
+        // (e num recarregamento). Se a aba foi fechada de verdade, o servidor tira a pessoa
+        // da sala sozinho, poucos segundos depois que a conexão cai.
 
         // O servidor aceitou a entrada (sala pública ou senha correta)
-        socket.on('join_ok', () => {
+        socket.on('join_ok', (data) => {
             document.getElementById('login-screen').style.display = 'none';
             document.getElementById('room-password').value = '';
+            document.getElementById('login-error').innerText = '';
+            const token = data && typeof data.token === 'string' ? data.token : '';
+            if (token && savedJoin) {
+                // Próximas reconexões usam a chave; a senha não fica guardada
+                savedJoin = { username: savedJoin.username, room: savedJoin.room, token: token, mode: 'join' };
+            }
+            saveSession(token);
         });
 
         // O servidor recusou a entrada
@@ -803,6 +920,8 @@
         socket.on('join_error', (data) => {
             const pw = document.getElementById('room-password');
             // Uma tentativa recusada não pode virar auto-entrada na próxima reconexão
+            // (ex.: a sala acabou enquanto o celular estava em outro app)
+            clearSession();
             savedJoin = null;
             currentRoom = '';
             document.getElementById('login-screen').style.display = 'flex';
@@ -819,6 +938,7 @@
         });
 
         socket.on('kicked', (data) => {
+            clearSession();
             alert(data.reason);
             window.location.reload();
         });
@@ -1334,7 +1454,10 @@
 
         socket.on('phone_view_token', async (data) => {
             stopPhoneView();
-            const room = new LivekitClient.Room({ adaptiveStream: true });
+            const room = new LivekitClient.Room({
+                // Sem pausar o vídeo em segundo plano: senão a mini janela congela
+                adaptiveStream: { pauseVideoInBackground: false }
+            });
             lkRoom = room;
 
             room.on(LivekitClient.RoomEvent.TrackSubscribed, (track) => {
