@@ -94,16 +94,6 @@
         }
         #custom-fs-btn:hover { background: var(--accent); border-color: var(--accent); }
 
-        /* Mini janela (Picture-in-Picture): logo abaixo do botão de tela cheia */
-        #pip-btn {
-            position: absolute; top: 58px; right: 15px; z-index: 60;
-            background: rgba(15, 15, 19, 0.75); border: 1px solid rgba(255, 255, 255, 0.25);
-            color: #fff; padding: 0.45rem 0.75rem; border-radius: 8px;
-            font-size: 0.85rem; cursor: pointer; backdrop-filter: blur(4px);
-            display: none; align-items: center; gap: 0.35rem;
-        }
-        #pip-btn:hover { background: var(--accent); border-color: var(--accent); }
-
         #unmute-overlay {
             position: absolute; top: 15px; left: 50%; transform: translateX(-50%);
             z-index: 60; background: rgba(0,0,0,0.85); border: 1px solid var(--accent);
@@ -308,7 +298,6 @@
     <main>
         <div class="video-container" id="vid-container">
             <button id="custom-fs-btn" onclick="toggleCustomFullscreen()">⛶ Tela Cheia</button>
-            <button id="pip-btn" type="button" onclick="togglePip()">🗗 Mini janela</button>
             <div id="unmute-overlay" onclick="unmuteVideo()">🔊 Toque aqui para ativar o som</div>
             <div id="player"></div>
             <video id="screen-share-video" autoplay playsinline muted autopictureinpicture></video>
@@ -549,7 +538,6 @@
 
         function setScreenVisible(visible) {
             screenVideoElem.style.display = visible ? 'block' : 'none';
-            updatePipBtn();
         }
 
         function clearScreenVideo() {
@@ -559,24 +547,14 @@
         }
 
         // ---------- Mini janela (Picture-in-Picture), igual à do YouTube ----------
-        // Funciona com a transmissão de tela (do computador ou do celular).
-        const pipBtn = document.getElementById('pip-btn');
-
-        function pipSupported() {
-            return Boolean((document.pictureInPictureEnabled && screenVideoElem.requestPictureInPicture)
-                || typeof screenVideoElem.webkitSetPresentationMode === 'function');
-        }
-
+        // Sem botão: abre sozinha quando você minimiza o navegador ou vai para outro app,
+        // com a transmissão de tela (do computador ou do celular) passando.
+        //  - iPhone/Safari: atributo autopictureinpicture.
+        //  - Android/Chrome: o próprio Chrome abre quando o vídeo está em TELA CHEIA.
+        //  - Chrome no PC: pela Media Session, quando o navegador permitir.
         function inPip() {
             return document.pictureInPictureElement === screenVideoElem
                 || screenVideoElem.webkitPresentationMode === 'picture-in-picture';
-        }
-
-        function updatePipBtn() {
-            if (!pipBtn) return;
-            const show = pipSupported() && screenVideoElem.style.display === 'block';
-            pipBtn.style.display = show ? 'flex' : 'none';
-            pipBtn.innerText = inPip() ? '🗗 Voltar' : '🗗 Mini janela';
         }
 
         async function enterPip() {
@@ -602,14 +580,11 @@
             } catch (e) {}
         }
 
-        function togglePip() {
-            if (inPip()) exitPip();
-            else enterPip();
-        }
+        // Voltou para o navegador: a mini janela fecha e o vídeo volta para a página
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && inPip()) exitPip();
+        });
 
-        screenVideoElem.addEventListener('enterpictureinpicture', updatePipBtn);
-        screenVideoElem.addEventListener('leavepictureinpicture', updatePipBtn);
-        screenVideoElem.addEventListener('webkitpresentationmodechanged', updatePipBtn);
         // Safari/iPhone: entra na mini janela sozinho ao sair do navegador
         try { screenVideoElem.autoPictureInPicture = true; } catch (e) {}
         // Chrome: abre a mini janela sozinho ao trocar de aba/app, quando o navegador permitir
