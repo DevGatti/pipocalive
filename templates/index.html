@@ -538,6 +538,28 @@
 
         function setScreenVisible(visible) {
             screenVideoElem.style.display = visible ? 'block' : 'none';
+            updateMediaSession(visible);
+        }
+
+        // Avisa o navegador que tem um vídeo tocando (aparece nos controles de mídia do
+        // celular). O Chrome usa isso para decidir abrir a mini janela sozinho, mesmo
+        // fora da tela cheia, quando você sai do navegador.
+        function updateMediaSession(playing) {
+            try {
+                if (!('mediaSession' in navigator)) return;
+                if (playing) {
+                    if (window.MediaMetadata) {
+                        navigator.mediaSession.metadata = new MediaMetadata({
+                            title: 'Transmissão ao vivo',
+                            artist: currentRoom ? `PipocaLive · Sala ${currentRoom}` : 'PipocaLive',
+                            artwork: [{ src: 'https://cdn-icons-png.flaticon.com/512/3163/3163478.png', sizes: '512x512', type: 'image/png' }]
+                        });
+                    }
+                    navigator.mediaSession.playbackState = 'playing';
+                } else {
+                    navigator.mediaSession.playbackState = 'none';
+                }
+            } catch (e) {}
         }
 
         function clearScreenVideo() {
@@ -1438,22 +1460,11 @@
             room.on(LivekitClient.RoomEvent.TrackSubscribed, (track) => {
                 clearTimeout(lkWaitTimer);
                 if (track.kind === LivekitClient.Track.Kind.Audio) {
+                    // O som vai no PRÓPRIO vídeo (antes era um <audio> separado). Para o Chrome,
+                    // vídeo mudo não abre a mini janela sozinho ao sair do navegador.
                     phoneAudioTrack = track;
-                    const audioEl = document.createElement('audio');
-                    audioEl.autoplay = true;
-                    audioEl.playsInline = true;
-                    if (phoneAudioEl) { try { phoneAudioEl.remove(); } catch (e) {} }
-                    audioEl.muted = !audioUnlocked;
-                    document.body.appendChild(audioEl);
-                    phoneAudioEl = audioEl;
-                    track.attach(audioEl);
-                    audioEl.play().catch(() => {
-                        if (!audioEl.muted) {
-                            setScreenMuted(true);
-                            audioEl.play().catch(() => {});
-                        }
-                    });
-                    if (!audioUnlocked && unmuteOverlay) unmuteOverlay.style.display = 'flex';
+                    track.attach(screenVideoElem);
+                    playRemoteMedia();
                     return;
                 }
                 if (track.kind !== LivekitClient.Track.Kind.Video) return;
@@ -1465,10 +1476,7 @@
             room.on(LivekitClient.RoomEvent.TrackUnsubscribed, (track) => {
                 if (track.kind === LivekitClient.Track.Kind.Audio) {
                     if (phoneAudioTrack === track) phoneAudioTrack = null;
-                    if (phoneAudioEl) {
-                        try { phoneAudioEl.remove(); } catch (e) {}
-                        phoneAudioEl = null;
-                    }
+                    try { track.detach(screenVideoElem); } catch (e) {}
                     return;
                 }
                 if (track.kind !== LivekitClient.Track.Kind.Video) return;
