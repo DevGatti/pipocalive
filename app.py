@@ -22,6 +22,14 @@ socketio = SocketIO(
 rooms_state = {}
 sid_to_user = {}
 room_passwords = {}  # sala -> hash da senha (nunca é enviado aos clientes)
+# (sala, apelido) -> chave de reentrada. O navegador guarda só na aba (sessionStorage):
+# se o celular descarregar a página ao trocar de app, ela volta para a sala sozinha,
+# sem pedir nome/sala/senha de novo e sem guardar a senha no aparelho.
+rejoin_tokens = {}
+
+def drop_rejoin_tokens(room, username=None):
+    for key in [k for k in rejoin_tokens if k[0] == room and (username is None or k[1] == username)]:
+        rejoin_tokens.pop(key, None)
 
 # Uma queda rápida de internet (ou trocar de app no celular) não pode apagar a
 # pessoa da "Galera": só remove depois da tolerância, se ela não reconectar.
@@ -90,6 +98,7 @@ def mark_empty(room):
             room_passwords.pop(room, None)
             empty_since.pop(room, None)
             host_grace_pending.pop(room, None)
+            drop_rejoin_tokens(room)
             for key in [k for k in pending_leaves if k[0] == room]:
                 pending_leaves.pop(key, None)
 
@@ -214,6 +223,7 @@ def service_worker():
 def create_room(room, username, host_sid, password):
     """Cria a sala (usada pelo site e pelo app). Quem cria é o dono e define a senha (opcional)."""
     host_grace_pending.pop(room, None)
+    drop_rejoin_tokens(room)  # sala nova com nome reaproveitado não aceita chaves antigas
     for key in [k for k in pending_leaves if k[0] == room]:
         pending_leaves.pop(key, None)
     empty_since.pop(room, None)
@@ -342,8 +352,12 @@ def on_join(data):
         if room not in rooms_state:
             emit_to(sid, 'join_error', {'reason': 'room_not_found'})
             return
-        # Sala privada: exige a senha antes de deixar entrar
-        if room in room_passwords:
+        token = str(data.get('token', ''))[:100]
+        saved_token = rejoin_tokens.get((room, username))
+        has_token = bool(token and saved_token and secrets.compare_digest(saved_token, token))
+        # Sala privada: exige a senha antes de deixar entrar (ou a chave de reentrada
+        # de quem já tinha entrado com a senha certa nesta aba)
+        if room in room_passwords and not has_token:
             if not password:
                 emit_to(sid, 'join_error', {'reason': 'password_required'})
                 return
@@ -374,7 +388,11 @@ def on_join(data):
         state['host_sid'] = sid
         host_grace_pending.pop(room, None)
 
-    emit_to(sid, 'join_ok', {})
+    token = rejoin_tokens.get((room, username))
+    if not token:
+        token = secrets.token_urlsafe(24)
+        rejoin_tokens[(room, username)] = token
+    emit_to(sid, 'join_ok', {'token': token})
     emit_to(sid, 'sync_state', state)
     emit_users(room)
 
@@ -481,6 +499,7 @@ def on_admin_action(data):
     elif action == 'kick':
         if target == state.get('host'):
             return
+        drop_rejoin_tokens(room, target)  # expulso não volta sozinho pela reentrada
         for sid in member_sids(room, target):
             emit_to(sid, 'kicked', {'reason': 'Você foi removido pelo Dono da Sala.'})
             remove_user_from_room(sid, explicit=True)
